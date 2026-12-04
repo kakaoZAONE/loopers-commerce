@@ -60,7 +60,7 @@ zaone:
     base-url: ${AI_BASE_URL:http://localhost:8000}
     internal-token: ${AI_INTERNAL_TOKEN:change-me-internal-token}
     connect-timeout-seconds: 5
-    read-timeout-seconds: ${AI_READ_TIMEOUT_SECONDS:180}
+    read-timeout-seconds: ${AI_READ_TIMEOUT_SECONDS:420}
     rate-limit-per-hour: ${AI_RATE_LIMIT_PER_HOUR:20}
 
 ---
