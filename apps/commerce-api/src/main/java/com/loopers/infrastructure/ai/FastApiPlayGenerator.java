@@ -1,157 +1,179 @@
 package com.loopers.infrastructure.ai;
 
-import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.loopers.domain.ai.PlayGenerator;
 import com.loopers.domain.ai.SceneDraft;
 import com.loopers.domain.exploration.SceneType;
+import com.loopers.domain.exploration.UsageTransition;
 import com.loopers.support.config.ZaoneProperties;
 import com.loopers.support.error.CoreException;
 import com.loopers.support.error.ErrorType;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.core.ParameterizedTypeReference;
+import org.springframework.core.io.ByteArrayResource;
+import org.springframework.http.HttpEntity;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
+import org.springframework.util.LinkedMultiValueMap;
+import org.springframework.util.MultiValueMap;
 import org.springframework.web.client.ResourceAccessException;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientResponseException;
 
 import java.net.SocketTimeoutException;
-import java.time.Duration;
 import java.util.ArrayList;
-import java.util.EnumMap;
+import java.util.Base64;
 import java.util.List;
 import java.util.Map;
-import java.util.UUID;
 
-/**
- * FastAPI 내부 호출 (X-Internal-Token). AI 서버 주소는 외부에 열지 않는다.
- */
+/** Adapter for chaeyeoniklmw/kakao_ai's multipart /generate contract. */
 @Slf4j
 @Component
 public class FastApiPlayGenerator implements PlayGenerator {
+    private final RestClient client;
+    private final RestClient imageClient;
+    private final String baseUrl;
+    private final ObjectMapper mapper;
 
-    private final RestClient restClient;
-    private final ObjectMapper objectMapper;
-
-    public FastApiPlayGenerator(ZaoneProperties properties, ObjectMapper objectMapper) {
+    public FastApiPlayGenerator(ZaoneProperties properties, ObjectMapper mapper) {
         ZaoneProperties.Ai ai = properties.ai();
-        this.objectMapper = objectMapper;
+        this.baseUrl = ai.baseUrl().replaceAll("/+$", "");
+        this.mapper = mapper;
         SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
-        factory.setConnectTimeout(Duration.ofSeconds(ai.connectTimeoutSeconds()));
-        factory.setReadTimeout(Duration.ofSeconds(ai.readTimeoutSeconds()));
-        this.restClient = RestClient.builder()
-            .baseUrl(ai.baseUrl())
-            .requestFactory(factory)
-            .defaultHeader("X-Internal-Token", ai.internalToken())
-            .build();
+        factory.setConnectTimeout(ai.connectTimeoutSeconds() * 1000);
+        factory.setReadTimeout(ai.readTimeoutSeconds() * 1000);
+        this.client = RestClient.builder().baseUrl(baseUrl).requestFactory(factory)
+            .defaultHeader("X-Internal-Token", ai.internalToken()).build();
+        this.imageClient = RestClient.builder().requestFactory(factory).build();
     }
 
     @Override
     public List<SceneDraft> generate(Long materialId, Map<String, Object> material, List<String> imageRefs,
                                      List<SceneType> sceneTypes, String additionalPrompt) {
-        FastApiDto.GenerateRequest request = new FastApiDto.GenerateRequest(requestId(), materialId, material, imageRefs,
-            sceneTypes.stream().map(Enum::name).toList(), additionalPrompt);
-        FastApiDto.GenerateResult result = post("/api/v1/internal/ai/generate", request,
-            new ParameterizedTypeReference<FastApiDto.Envelope<FastApiDto.GenerateResult>>() {
-            });
-
-        // 장면 유형별로 하나씩. 빠진 장면·모르는 유형은 SCENE_INVALID_RESPONSE
-        Map<SceneType, SceneDraft> byType = new EnumMap<>(SceneType.class);
-        if (result.scenes() != null) {
-            for (FastApiDto.SceneResult scene : result.scenes()) {
-                SceneType type = parseType(scene.sceneType());
-                if (type != null) {
-                    byType.putIfAbsent(type, toDraft(type, scene));
+        try {
+            MultiValueMap<String, Object> form = toForm(material, imageRefs, additionalPrompt);
+            String json = client.post().uri("/generate").contentType(MediaType.MULTIPART_FORM_DATA)
+                .accept(MediaType.APPLICATION_JSON).body(form).retrieve().body(String.class);
+            KakaoAiDto response = mapper.readValue(json, KakaoAiDto.class);
+            Map<SceneType, SceneDraft> byType = new java.util.EnumMap<>(SceneType.class);
+            if (response.scenes() != null) {
+                for (KakaoAiDto.Scene scene : response.scenes()) {
+                    SceneType type = parseType(scene.type());
+                    if (type != null && sceneTypes.contains(type)) byType.putIfAbsent(type, toDraft(type, scene));
                 }
             }
+            return sceneTypes.stream().map(t -> byType.getOrDefault(t, SceneDraft.invalid(t))).toList();
+        } catch (RestClientResponseException e) {
+            log.warn("kakao_ai /generate failed status={}", e.getStatusCode().value());
+            throw new CoreException(e.getStatusCode().value() == 503 ? ErrorType.AI_SERVER_UNAVAILABLE : ErrorType.AI_GENERATION_FAILED);
+        } catch (ResourceAccessException e) {
+            if (e.getCause() instanceof SocketTimeoutException) throw new CoreException(ErrorType.AI_TIMEOUT);
+            log.warn("kakao_ai connection failed: {}", e.getMessage());
+            throw new CoreException(ErrorType.AI_SERVER_UNAVAILABLE);
+        } catch (CoreException e) {
+            throw e;
+        } catch (Exception e) {
+            log.warn("kakao_ai response could not be parsed: {}", e.getMessage());
+            throw new CoreException(ErrorType.AI_GENERATION_FAILED);
         }
-        List<SceneDraft> drafts = new ArrayList<>();
-        for (SceneType type : sceneTypes) {
-            drafts.add(byType.getOrDefault(type, SceneDraft.invalid(type)));
-        }
-        return drafts;
     }
 
     @Override
-    public SceneDraft generateScene(SceneType sceneType, Map<String, Object> material, List<String> imageRefs,
-                                    String additionalPrompt, List<OtherScene> otherScenes) {
-        FastApiDto.GenerateSceneRequest request = new FastApiDto.GenerateSceneRequest(requestId(), sceneType.name(),
-            material, imageRefs, additionalPrompt,
-            otherScenes.stream().map(o -> new FastApiDto.OtherScene(o.sceneType().name(), o.title())).toList());
-        FastApiDto.SceneResult scene = post("/api/v1/internal/ai/generate-scene", request,
-            new ParameterizedTypeReference<FastApiDto.Envelope<FastApiDto.SceneResult>>() {
-            });
-        if (scene.sceneType() != null && parseType(scene.sceneType()) != sceneType) {
-            return SceneDraft.invalid(sceneType);
-        }
-        return toDraft(sceneType, scene);
+    public SceneDraft generateScene(SceneType type, Map<String, Object> material, List<String> imageRefs,
+                                   String additionalPrompt, List<OtherScene> otherScenes) {
+        // kakao_ai exposes per-type regeneration only for a previous run_id. We don't persist AI run ids yet,
+        // so request the current API's full generation and keep the requested scene in the application layer.
+        return generate(null, material, imageRefs, List.of(type), additionalPrompt).stream().findFirst()
+            .orElseGet(() -> SceneDraft.invalid(type));
     }
 
-    private SceneDraft toDraft(SceneType type, FastApiDto.SceneResult s) {
-        boolean success = "SUCCESS".equalsIgnoreCase(s.status());
-        String errorCode = success ? null : (s.error() != null && s.error().code() != null ? s.error().code() : "SCENE_GENERATION_FAILED");
-        String errorMessage = success ? null : ErrorType.fromCode(errorCode).getMessage();
-        return new SceneDraft(type, success, s.title(), s.usageTransition(), s.description(), s.imageCaption(),
-            nn(s.appliedFeatures()), nn(s.combinedMaterials()), nn(s.playExtensions()), nn(s.preUseChecks()),
-            s.imageBase64(), s.mimeType(), s.qualityStatus(), s.qualityReason(), s.attemptCount(), errorCode, errorMessage);
+    private MultiValueMap<String, Object> toForm(Map<String, Object> m, List<String> refs, String prompt) {
+        MultiValueMap<String, Object> body = new LinkedMultiValueMap<>();
+        add(body, "name", text(m, "name", text(m, "description", "소재")));
+        add(body, "original_use", text(m, "previousUse", "기존 쓰임 정보 없음"));
+        addAll(body, "material_type", values(m.get("materialTypes"), m.get("materialTypeOther"), "모름"));
+        addAll(body, "shape", values(m.get("shapes"), m.get("shapeOther"), "모름"));
+        add(body, "size", text(m, "sizeThickness", "정보 없음"));
+        add(body, "color", text(m, "color", "정보 없음"));
+        addAll(body, "properties", features(values(m.get("features"), m.get("featureOther"), "모름")));
+        String interest = text(m, "intendedActivity", "소재의 창의적인 놀이 활용");
+        if (prompt != null && !prompt.isBlank()) interest += "\n추가 요청: " + prompt.trim();
+        add(body, "interest", interest);
+        add(body, "constraints", text(m, "constraints", "없음"));
+        add(body, "style", "clay_real");
+        add(body, "creativity", "balanced");
+        int i = 0;
+        if (refs != null) for (String ref : refs.stream().limit(5).toList()) {
+            if (ref == null || ref.isBlank()) continue;
+            byte[] bytes = imageClient.get().uri(ref).retrieve().body(byte[].class);
+            if (bytes == null || bytes.length == 0) continue;
+            final String filename = "material-" + (++i) + ".jpg";
+            ByteArrayResource resource = new ByteArrayResource(bytes) {
+                @Override public String getFilename() { return filename; }
+            };
+            HttpHeaders headers = new HttpHeaders();
+            headers.setContentType(MediaType.IMAGE_JPEG);
+            body.add("photos", new HttpEntity<>(resource, headers));
+        }
+        return body;
     }
 
-    private <T> T post(String path, Object body, ParameterizedTypeReference<FastApiDto.Envelope<T>> type) {
-        try {
-            FastApiDto.Envelope<T> envelope = restClient.post()
-                .uri(path)
-                .contentType(MediaType.APPLICATION_JSON)
-                .accept(MediaType.APPLICATION_JSON)
-                .body(body)
-                .retrieve()
-                .body(type);
-            if (envelope == null || envelope.result() == null) {
-                throw new CoreException(ErrorType.AI_GENERATION_FAILED, "AI 서버 응답이 비어 있어요.");
+    private SceneDraft toDraft(SceneType type, KakaoAiDto.Scene s) {
+        String imageUrl = s.imageUrl();
+        String imageBase64 = null;
+        String mimeType = "image/jpeg";
+        if (imageUrl != null && !imageUrl.isBlank()) {
+            try {
+                java.net.URI expected = java.net.URI.create(baseUrl);
+                java.net.URI uri = expected.resolve(imageUrl);
+                if (!expected.getHost().equalsIgnoreCase(uri.getHost())) throw new IllegalArgumentException("Unexpected AI image host");
+                byte[] image = imageClient.get().uri(uri).retrieve().body(byte[].class);
+                if (image != null && image.length > 0) {
+                    imageBase64 = Base64.getEncoder().encodeToString(image);
+                }
+            } catch (Exception e) {
+                log.warn("AI image fetch failed type={} message={}", type, e.getMessage());
             }
-            return envelope.result();
-        } catch (RestClientResponseException e) {
-            String code = errorCode(e.getResponseBodyAsString());
-            log.warn("AI 서버 오류 status={} code={}", e.getStatusCode().value(), code);
-            if ("AI_CONTENT_BLOCKED".equals(code)) {
-                throw new CoreException(ErrorType.AI_CONTENT_BLOCKED);
-            }
-            if (e.getStatusCode().value() == 503) {
-                throw new CoreException(ErrorType.AI_SERVER_UNAVAILABLE);
-            }
-            throw new CoreException(ErrorType.AI_GENERATION_FAILED);
-        } catch (ResourceAccessException e) {
-            if (e.getCause() instanceof SocketTimeoutException) {
-                throw new CoreException(ErrorType.AI_TIMEOUT);
-            }
-            log.warn("AI 서버 연결 실패: {}", e.getMessage());
-            throw new CoreException(ErrorType.AI_SERVER_UNAVAILABLE);
         }
-    }
-
-    private String errorCode(String body) {
-        try {
-            JsonNode node = objectMapper.readTree(body);
-            return node.path("code").asText(null);
-        } catch (Exception e) {
-            return null;
-        }
+        String madeThing = s.madeThing() == null ? "" : "만들어 보는 것: " + s.madeThing();
+        String logic = s.childLogic() == null ? "" : "아이의 생각: " + s.childLogic();
+        String child = s.childSays() == null ? "" : "아이의 말: “" + s.childSays() + "”";
+        String desc = List.of(madeThing, logic, child).stream().filter(v -> !v.isBlank()).collect(java.util.stream.Collectors.joining("\n"));
+        boolean ok = s.error() == null && s.title() != null && !s.title().isBlank() && imageBase64 != null;
+        return new SceneDraft(type, ok, s.title(), new UsageTransition(null, s.useShift()), desc,
+            s.caption(), List.of(), List.of(), s.nextPlay() == null ? List.of() : List.of(s.nextPlay()),
+            s.checkBeforeUse() == null ? List.of() : s.checkBeforeUse(), imageBase64, mimeType,
+            Boolean.TRUE.equals(s.verified()) ? "PASSED" : "REVIEW", s.error(), s.attempts(),
+            ok ? null : "SCENE_GENERATION_FAILED", ok ? null : "AI 장면을 완성하지 못했어요.");
     }
 
     private static SceneType parseType(String value) {
-        try {
-            return value == null ? null : SceneType.valueOf(value.trim().toUpperCase());
-        } catch (IllegalArgumentException e) {
-            return null;
-        }
+        if (value == null) return null;
+        return switch (value.trim()) {
+            case "탐색", "EXPLORE" -> SceneType.EXPLORE;
+            case "변형", "TRANSFORM" -> SceneType.TRANSFORM;
+            case "조합", "COMBINE" -> SceneType.COMBINE;
+            default -> null;
+        };
     }
-
-    private static List<String> nn(List<String> list) {
-        return list == null ? List.of() : list;
+    private static List<String> values(Object value, Object other, String fallback) {
+        List<String> out = new ArrayList<>();
+        if (value instanceof List<?> list) list.stream().filter(String.class::isInstance).map(String.class::cast).forEach(out::add);
+        if (other instanceof String s && !s.isBlank()) out.add("기타");
+        if (out.isEmpty()) out.add(fallback);
+        return out.stream().distinct().toList();
     }
-
-    private static String requestId() {
-        return "req_" + UUID.randomUUID().toString().replace("-", "").substring(0, 16);
+    private static List<String> features(List<String> values) {
+        Map<String, String> names = Map.of("잘 휘어짐", "잘 휘어져요", "잘 늘어남", "잘 늘어나요", "단단함", "단단해요",
+            "부드러움", "부드러워요", "가벼움", "가벼워요", "속이 비어 있음", "속이 비어있어요",
+            "서로 끼울 수 있음", "서로 끼울 수 있어요", "쌓을 수 있음", "쌓을 수 있어요", "빛이 통과함", "빛이 통과해요",
+            "표면에 요철이 있음", "거칠거칠해요");
+        return values.stream().map(v -> names.getOrDefault(v, v)).distinct().toList();
     }
+    private static String text(Map<String, Object> map, String key, String fallback) {
+        Object v = map.get(key); return v == null || v.toString().isBlank() ? fallback : v.toString();
+    }
+    private static void add(MultiValueMap<String,Object> map, String key, String value) { map.add(key, value); }
+    private static void addAll(MultiValueMap<String,Object> map, String key, List<String> values) { values.forEach(v -> map.add(key, v)); }
 }
