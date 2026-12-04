@@ -20,6 +20,8 @@ import com.loopers.support.time.Times;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
+import org.springframework.beans.factory.annotation.Qualifier;
+import java.util.concurrent.Executor;
 
 import java.time.Duration;
 import java.util.Base64;
@@ -34,7 +36,6 @@ import java.util.UUID;
  * AI 호출(수십 초)은 트랜잭션 밖에서 하고, 결과 저장만 도메인 서비스의 짧은 트랜잭션으로 처리한다.
  */
 @Slf4j
-@RequiredArgsConstructor
 @Component
 public class ExplorationFacade {
 
@@ -47,8 +48,23 @@ public class ExplorationFacade {
     private final FileStorage fileStorage;
     private final RateLimiter rateLimiter;
     private final ZaoneProperties properties;
+    private final Executor aiGenerationExecutor;
 
     /** 401 — 외부 AI 동의(externalAiConsent=true) 필수, MVP 동기. 세 장면 다 실패해도 탐색은 FAILED 로 생성 */
+    public ExplorationFacade(ExplorationService explorationService, MaterialService materialService,
+                             MaterialFacade materialFacade, PlayGenerator playGenerator, FileStorage fileStorage,
+                             RateLimiter rateLimiter, ZaoneProperties properties,
+                             @Qualifier("aiGenerationExecutor") Executor aiGenerationExecutor) {
+        this.explorationService = explorationService;
+        this.materialService = materialService;
+        this.materialFacade = materialFacade;
+        this.playGenerator = playGenerator;
+        this.fileStorage = fileStorage;
+        this.rateLimiter = rateLimiter;
+        this.properties = properties;
+        this.aiGenerationExecutor = aiGenerationExecutor;
+    }
+
     public ExplorationInfo.Detail create(Requester requester, Long materialId, String additionalPrompt, Boolean consent) {
         requester.requireSession();
         if (!Boolean.TRUE.equals(consent)) {
@@ -58,14 +74,15 @@ public class ExplorationFacade {
         checkAiAvailable(requester);
 
         String prompt = blankToNull(additionalPrompt);
-        List<SceneDraft> drafts = playGenerator.generate(materialId, MaterialFacade.toAiMaterial(material),
-            materialFacade.imageUrls(material), ExplorationModel.SCENE_TYPES, prompt);
-
-        Map<SceneType, SceneGenerationModel> generations = new EnumMap<>(SceneType.class);
-        for (SceneDraft draft : drafts) {
-            generations.put(draft.sceneType(), toGeneration(draft, null));
+        Map<SceneType, SceneGenerationModel> pending = new EnumMap<>(SceneType.class);
+        for (SceneType type : ExplorationModel.SCENE_TYPES) pending.put(type, SceneGenerationModel.pending(prompt));
+        ExplorationModel exploration = explorationService.create(requester, materialId, prompt, pending);
+        try {
+            aiGenerationExecutor.execute(() -> generateAll(requester, exploration.getId(), materialId, prompt));
+        } catch (RuntimeException e) {
+            log.error("AI 생성 작업을 큐에 등록하지 못했습니다 explorationId={}", exploration.getId(), e);
+            failPending(requester, exploration.getId(), ExplorationModel.SCENE_TYPES, prompt);
         }
-        ExplorationModel exploration = explorationService.create(requester, materialId, prompt, generations);
         return toDetail(exploration);
     }
 
@@ -98,19 +115,17 @@ public class ExplorationFacade {
         String aiPrompt = regenPrompt != null ? regenPrompt : exploration.getAdditionalPrompt();
         checkAiAvailable(requester);
 
-        SceneDraft draft = playGenerator.generateScene(type, MaterialFacade.toAiMaterial(material),
-            materialFacade.imageUrls(material), aiPrompt, others);
-        SceneGenerationModel generation = toGeneration(draft, regenPrompt);
-
-        ExplorationModel updated = explorationService.addGeneration(requester, explorationId, type, generation);
-        PlaySceneModel scene = updated.scene(type).orElseThrow();
-        ExplorationInfo.Scene view = toScene(scene, generation);
-        if (!generation.isSuccess()) {
-            ErrorType errorType = ErrorType.fromCode(generation.getErrorCode());
-            throw new CoreException(errorType, generation.getErrorMessage(),
-                new ExplorationInfo.Regenerated(updated.getId(), view));
+        SceneGenerationModel pending = SceneGenerationModel.pending(regenPrompt);
+        ExplorationModel updated = explorationService.addGeneration(requester, explorationId, type, pending);
+        try {
+            aiGenerationExecutor.execute(() -> regenerateOne(requester, explorationId, type, material.getId(), aiPrompt, regenPrompt));
+        } catch (RuntimeException e) {
+            log.error("장면 재생성 작업을 큐에 등록하지 못했습니다 explorationId={} type={}", explorationId, type, e);
+            explorationService.addGeneration(requester, explorationId, type,
+                SceneGenerationModel.failed("AI_SERVER_UNAVAILABLE", "AI 생성 작업을 시작하지 못했어요.", 0, regenPrompt));
         }
-        return new ExplorationInfo.Regenerated(updated.getId(), view);
+        PlaySceneModel scene = updated.scene(type).orElseThrow();
+        return new ExplorationInfo.Regenerated(updated.getId(), toScene(scene, pending));
     }
 
     /** 503 — 로그인 필요, 세 장면 모두 성공해야 저장 */
@@ -128,6 +143,50 @@ public class ExplorationFacade {
     }
 
     // ---------------------------------------------------------------- helpers
+
+    private void generateAll(Requester requester, Long explorationId, Long materialId, String prompt) {
+        try {
+            MaterialModel material = materialService.getOwned(requester, materialId);
+            List<SceneDraft> drafts = playGenerator.generate(materialId, MaterialFacade.toAiMaterial(material),
+                materialFacade.imageUrls(material), ExplorationModel.SCENE_TYPES, prompt);
+            Map<SceneType, SceneDraft> byType = new EnumMap<>(SceneType.class);
+            drafts.forEach(d -> byType.put(d.sceneType(), d));
+            for (SceneType type : ExplorationModel.SCENE_TYPES) {
+                SceneDraft draft = byType.getOrDefault(type, SceneDraft.invalid(type));
+                explorationService.addGeneration(requester, explorationId, type, toGeneration(draft, prompt));
+            }
+        } catch (Exception e) {
+            log.error("AI 전체 생성 실패 explorationId={}", explorationId, e);
+            failPending(requester, explorationId, ExplorationModel.SCENE_TYPES, prompt);
+        }
+    }
+
+    private void regenerateOne(Requester requester, Long explorationId, SceneType type, Long materialId,
+                               String aiPrompt, String generationPrompt) {
+        try {
+            MaterialModel material = materialService.getOwned(requester, materialId);
+            SceneDraft draft = playGenerator.generateScene(type, MaterialFacade.toAiMaterial(material),
+                materialFacade.imageUrls(material), aiPrompt, List.of());
+            explorationService.addGeneration(requester, explorationId, type, toGeneration(draft, generationPrompt));
+        } catch (Exception e) {
+            log.error("AI 장면 재생성 실패 explorationId={} type={}", explorationId, type, e);
+            explorationService.addGeneration(requester, explorationId, type,
+                SceneGenerationModel.failed("SCENE_GENERATION_FAILED", ErrorType.AI_GENERATION_FAILED.getMessage(), 0, generationPrompt));
+        }
+    }
+
+    private void failPending(Requester requester, Long explorationId, List<SceneType> types, String prompt) {
+        for (SceneType type : types) {
+            try {
+                ExplorationModel current = explorationService.getOwned(requester, explorationId);
+                boolean pending = current.scene(type).flatMap(PlaySceneModel::latest).map(SceneGenerationModel::isPending).orElse(false);
+                if (pending) explorationService.addGeneration(requester, explorationId, type,
+                    SceneGenerationModel.failed("AI_GENERATION_FAILED", ErrorType.AI_GENERATION_FAILED.getMessage(), 0, prompt));
+            } catch (Exception e) {
+                log.error("AI 실패 상태 저장 실패 explorationId={} type={}", explorationId, type, e);
+            }
+        }
+    }
 
     private void checkAiAvailable(Requester requester) {
         if (!properties.ai().enabled()) {
@@ -196,7 +255,7 @@ public class ExplorationFacade {
             g.getUsedFeatures(), g.getCombinedMaterials(), g.getPlayExtensions(), g.getPreUseChecks(),
             ok && g.getImageS3() != null ? fileStorage.presignGet(g.getImageS3(), IMAGE_URL_TTL) : null,
             g.getQualityStatus(), g.getAttemptCount(),
-            ok ? null : sceneError(g.getErrorCode(), g.getErrorMessage()));
+            ok || g.isPending() ? null : sceneError(g.getErrorCode(), g.getErrorMessage()));
     }
 
     /** retryable: 입력 자체가 막힌 경우(AI_CONTENT_BLOCKED)만 false */
