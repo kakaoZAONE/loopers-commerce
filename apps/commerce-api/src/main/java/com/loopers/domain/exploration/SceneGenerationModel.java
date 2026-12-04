@@ -90,6 +90,13 @@ public class SceneGenerationModel extends BaseEntity {
     protected SceneGenerationModel() {
     }
 
+    public static SceneGenerationModel pending(String additionalPrompt) {
+        SceneGenerationModel g = new SceneGenerationModel();
+        g.status = GenerationStatus.PENDING;
+        g.additionalPrompt = additionalPrompt;
+        return g;
+    }
+
     public static SceneGenerationModel success(SceneDraft draft, String imageKey, String additionalPrompt) {
         SceneGenerationModel g = new SceneGenerationModel();
         g.status = GenerationStatus.SUCCESS;
@@ -126,6 +133,10 @@ public class SceneGenerationModel extends BaseEntity {
 
     public boolean isSuccess() {
         return status == GenerationStatus.SUCCESS;
+    }
+
+    public boolean isPending() {
+        return status == GenerationStatus.PENDING;
     }
 
     /** 생성 순서 키. 아직 저장 전(id 0/null)이면 가장 최신으로 본다 */
