@@ -102,6 +102,10 @@ public class ExplorationModel extends BaseEntity {
 
     /** 장면별 성공 이력 유무로 전체 상태 계산 (전체 성공 / 일부 / 전체 실패) */
     public void recalculateStatus() {
+        if (scenes.stream().anyMatch(s -> s.latest().map(SceneGenerationModel::isPending).orElse(false))) {
+            status = ExplorationStatus.PROCESSING;
+            return;
+        }
         long ok = scenes.stream().filter(s -> s.latestSuccess().isPresent()).count();
         if (ok > 0 && ok == scenes.size()) {
             status = ExplorationStatus.COMPLETED;
