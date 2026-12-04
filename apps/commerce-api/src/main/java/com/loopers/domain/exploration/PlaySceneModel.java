@@ -82,6 +82,8 @@ public class PlaySceneModel extends BaseEntity {
                 return saved;
             }
         }
+        Optional<SceneGenerationModel> latest = latest();
+        if (latest.filter(SceneGenerationModel::isPending).isPresent()) return latest;
         return latestSuccess().or(this::latest);
     }
 
