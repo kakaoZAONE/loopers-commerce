@@ -141,7 +141,8 @@ public class FastApiPlayGenerator implements PlayGenerator {
                 java.net.URI expected = java.net.URI.create(baseUrl);
                 java.net.URI uri = expected.resolve(imageUrl);
                 if (!expected.getHost().equalsIgnoreCase(uri.getHost())) throw new IllegalArgumentException("Unexpected AI image host");
-                byte[] image = imageClient.get().uri(uri).retrieve().body(byte[].class);
+                URI fetchUri = URI.create(uri.toASCIIString());
+                byte[] image = imageClient.get().uri(fetchUri).retrieve().body(byte[].class);
                 if (image != null && image.length > 0) {
                     imageBase64 = Base64.getEncoder().encodeToString(image);
                 }
