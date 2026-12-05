@@ -22,6 +22,7 @@ import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientResponseException;
 
 import java.net.SocketTimeoutException;
+import java.net.URI;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
@@ -106,7 +107,19 @@ public class FastApiPlayGenerator implements PlayGenerator {
         int i = 0;
         if (refs != null) for (String ref : refs.stream().limit(5).toList()) {
             if (ref == null || ref.isBlank()) continue;
-            byte[] bytes = imageClient.get().uri(ref).retrieve().body(byte[].class);
+            URI imageUri = URI.create(ref);
+            byte[] bytes;
+            try {
+                // S3 presigned URLs are already encoded; pass URI directly to preserve the signature.
+                bytes = imageClient.get().uri(imageUri).retrieve().body(byte[].class);
+            } catch (RestClientResponseException e) {
+                log.warn("material image download failed status={} host={}",
+                    e.getStatusCode().value(), imageUri.getHost());
+                throw new CoreException(ErrorType.AI_GENERATION_FAILED);
+            } catch (ResourceAccessException e) {
+                log.warn("material image download connection failed host={}", imageUri.getHost());
+                throw new CoreException(ErrorType.AI_SERVER_UNAVAILABLE);
+            }
             if (bytes == null || bytes.length == 0) continue;
             final String filename = "material-" + (++i) + ".jpg";
             ByteArrayResource resource = new ByteArrayResource(bytes) {
