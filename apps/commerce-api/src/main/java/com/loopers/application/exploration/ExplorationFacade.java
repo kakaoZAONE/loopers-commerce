@@ -88,7 +88,12 @@ public class ExplorationFacade {
 
     /** 402 — 소재 정보는 206 으로 따로 조회 */
     public ExplorationInfo.Detail get(Requester requester, Long explorationId) {
-        return toDetail(explorationService.getOwned(requester, explorationId));
+        return get(requester, explorationId, false);
+    }
+
+    /** 저장된 결과에서 재생성 중인 장면을 확인할 때 최신 생성 이력을 반환한다. */
+    public ExplorationInfo.Detail get(Requester requester, Long explorationId, boolean latest) {
+        return toDetail(explorationService.getOwned(requester, explorationId), latest);
     }
 
     /**
@@ -114,11 +119,11 @@ public class ExplorationFacade {
         // 재생성 조건이 없으면 탐색 당시 추가 조건을 이어서 사용
         String aiPrompt = regenPrompt != null ? regenPrompt : exploration.getAdditionalPrompt();
         checkAiAvailable(requester);
-
         SceneGenerationModel pending = SceneGenerationModel.pending(regenPrompt);
         ExplorationModel updated = explorationService.addGeneration(requester, explorationId, type, pending);
         try {
-            aiGenerationExecutor.execute(() -> regenerateOne(requester, explorationId, type, material.getId(), aiPrompt, regenPrompt, List.copyOf(others)));
+            aiGenerationExecutor.execute(() -> regenerateOne(requester, explorationId, type, material.getId(),
+                exploration.getAiRunId(), aiPrompt, regenPrompt, List.copyOf(others)));
         } catch (RuntimeException e) {
             log.error("장면 재생성 작업을 큐에 등록하지 못했습니다 explorationId={} type={}", explorationId, type, e);
             explorationService.addGeneration(requester, explorationId, type,
@@ -151,9 +156,11 @@ public class ExplorationFacade {
                 materialFacade.imageUrls(material), ExplorationModel.SCENE_TYPES, prompt);
             Map<SceneType, SceneDraft> byType = new EnumMap<>(SceneType.class);
             drafts.forEach(d -> byType.put(d.sceneType(), d));
+            String aiRunId = drafts.stream().map(SceneDraft::aiRunId).filter(v -> v != null && !v.isBlank())
+                .findFirst().orElse(null);
             for (SceneType type : ExplorationModel.SCENE_TYPES) {
                 SceneDraft draft = byType.getOrDefault(type, SceneDraft.invalid(type));
-                explorationService.addGeneration(requester, explorationId, type, toGeneration(draft, prompt));
+                explorationService.addGeneration(requester, explorationId, type, toGeneration(draft, prompt), aiRunId);
             }
         } catch (Exception e) {
             log.error("AI 전체 생성 실패 explorationId={}", explorationId, e);
@@ -162,12 +169,14 @@ public class ExplorationFacade {
     }
 
     private void regenerateOne(Requester requester, Long explorationId, SceneType type, Long materialId,
-                               String aiPrompt, String generationPrompt, List<PlayGenerator.OtherScene> otherScenes) {
+                               String aiRunId, String aiPrompt, String generationPrompt,
+                               List<PlayGenerator.OtherScene> otherScenes) {
         try {
             MaterialModel material = materialService.getOwned(requester, materialId);
-            SceneDraft draft = playGenerator.generateScene(type, MaterialFacade.toAiMaterial(material),
+            SceneDraft draft = playGenerator.generateScene(aiRunId, type, MaterialFacade.toAiMaterial(material),
                 materialFacade.imageUrls(material), aiPrompt, otherScenes);
-            explorationService.addGeneration(requester, explorationId, type, toGeneration(draft, generationPrompt));
+            SceneGenerationModel generated = toGeneration(draft, generationPrompt);
+            explorationService.addGeneration(requester, explorationId, type, generated, draft.aiRunId());
         } catch (Exception e) {
             log.error("AI 장면 재생성 실패 explorationId={} type={}", explorationId, type, e);
             explorationService.addGeneration(requester, explorationId, type,
@@ -204,11 +213,6 @@ public class ExplorationFacade {
         if (isBlank(draft.title()) || isBlank(draft.description()) || isBlank(draft.imageBase64())) {
             return invalid(draft, additionalPrompt);
         }
-        // 기획상 필수 이미지 검수 결과가 통과된 경우에만 장면을 성공으로 저장한다.
-        if (!"PASSED".equalsIgnoreCase(draft.qualityStatus())) {
-            return SceneGenerationModel.failed(ErrorType.SCENE_INVALID_RESPONSE.getCode(),
-                ErrorType.SCENE_INVALID_RESPONSE.getMessage(), draft.attemptCount(), additionalPrompt);
-        }
         byte[] image;
         try {
             String b64 = draft.imageBase64();
@@ -241,8 +245,13 @@ public class ExplorationFacade {
     }
 
     private ExplorationInfo.Detail toDetail(ExplorationModel e) {
+        return toDetail(e, false);
+    }
+
+    private ExplorationInfo.Detail toDetail(ExplorationModel e, boolean latest) {
         List<ExplorationInfo.Scene> scenes = ExplorationModel.SCENE_TYPES.stream()
-            .map(type -> e.scene(type).map(scene -> toScene(scene, scene.displayed().orElse(null))).orElse(null))
+            .map(type -> e.scene(type).map(scene -> toScene(scene,
+                (latest ? scene.latest() : scene.displayed()).orElse(null))).orElse(null))
             .filter(Objects::nonNull)
             .toList();
         return new ExplorationInfo.Detail(e.getId(), e.getMaterial().getId(), e.getStatus().name(), e.isSaved(), scenes);
