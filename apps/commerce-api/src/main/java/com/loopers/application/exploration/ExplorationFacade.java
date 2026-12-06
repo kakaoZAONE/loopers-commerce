@@ -118,7 +118,7 @@ public class ExplorationFacade {
         SceneGenerationModel pending = SceneGenerationModel.pending(regenPrompt);
         ExplorationModel updated = explorationService.addGeneration(requester, explorationId, type, pending);
         try {
-            aiGenerationExecutor.execute(() -> regenerateOne(requester, explorationId, type, material.getId(), aiPrompt, regenPrompt));
+            aiGenerationExecutor.execute(() -> regenerateOne(requester, explorationId, type, material.getId(), aiPrompt, regenPrompt, List.copyOf(others)));
         } catch (RuntimeException e) {
             log.error("장면 재생성 작업을 큐에 등록하지 못했습니다 explorationId={} type={}", explorationId, type, e);
             explorationService.addGeneration(requester, explorationId, type,
@@ -162,11 +162,11 @@ public class ExplorationFacade {
     }
 
     private void regenerateOne(Requester requester, Long explorationId, SceneType type, Long materialId,
-                               String aiPrompt, String generationPrompt) {
+                               String aiPrompt, String generationPrompt, List<PlayGenerator.OtherScene> otherScenes) {
         try {
             MaterialModel material = materialService.getOwned(requester, materialId);
             SceneDraft draft = playGenerator.generateScene(type, MaterialFacade.toAiMaterial(material),
-                materialFacade.imageUrls(material), aiPrompt, List.of());
+                materialFacade.imageUrls(material), aiPrompt, otherScenes);
             explorationService.addGeneration(requester, explorationId, type, toGeneration(draft, generationPrompt));
         } catch (Exception e) {
             log.error("AI 장면 재생성 실패 explorationId={} type={}", explorationId, type, e);
@@ -203,6 +203,11 @@ public class ExplorationFacade {
         }
         if (isBlank(draft.title()) || isBlank(draft.description()) || isBlank(draft.imageBase64())) {
             return invalid(draft, additionalPrompt);
+        }
+        // 기획상 필수 이미지 검수 결과가 통과된 경우에만 장면을 성공으로 저장한다.
+        if (!"PASSED".equalsIgnoreCase(draft.qualityStatus())) {
+            return SceneGenerationModel.failed(ErrorType.SCENE_INVALID_RESPONSE.getCode(),
+                ErrorType.SCENE_INVALID_RESPONSE.getMessage(), draft.attemptCount(), additionalPrompt);
         }
         byte[] image;
         try {
