@@ -16,8 +16,10 @@ public interface ExplorationV1ApiSpec {
                                                              String idempotencyKey,
                                                              @Parameter(hidden = true) Requester requester);
 
-    @Operation(summary = "탐색 결과 상세 조회 (402)", description = "소재 정보는 206 으로 조회. 결과 PDF 는 FE 가 이 응답으로 생성")
-    ApiResponse<ExplorationV1Dto.ExplorationResponse> get(Long explorationId, @Parameter(hidden = true) Requester requester);
+    @Operation(summary = "탐색 결과 상세 조회 (402)", description = "소재 정보는 206 으로 조회. latest=true면 재생성 상태를 포함해 가장 최근 생성 이력을 조회")
+    ApiResponse<ExplorationV1Dto.ExplorationResponse> get(Long explorationId,
+                                                          @Parameter(description = "저장된 결과보다 최신 생성 이력을 우선 조회") boolean latest,
+                                                          @Parameter(hidden = true) Requester requester);
 
     @Operation(summary = "장면 하나 다시 만들기 (403)",
         description = "같은 sceneId 유지. 실패하면 502 + 기존 장면 유지 (result 에 실패 정보)")
