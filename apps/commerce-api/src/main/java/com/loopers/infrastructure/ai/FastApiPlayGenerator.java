@@ -142,7 +142,7 @@ public class FastApiPlayGenerator implements PlayGenerator {
         if (additionalPrompt != null && !additionalPrompt.isBlank()) {
             prompt.append("\n추가 요청: ").append(additionalPrompt.trim());
         }
-        return generate(null, material, imageRefs, prompt.toString(), List.of(type)).stream().findFirst()
+        return generate(null, material, imageRefs, List.of(type), prompt.toString()).stream().findFirst()
             .orElseGet(() -> SceneDraft.invalid(type));
     }
 
