@@ -19,6 +19,6 @@ public interface PlayGenerator {
                               List<SceneType> sceneTypes, String additionalPrompt);
 
     /** 703: 한 장면 생성 */
-    SceneDraft generateScene(SceneType sceneType, Map<String, Object> material, List<String> imageRefs,
+    SceneDraft generateScene(String aiRunId, SceneType sceneType, Map<String, Object> material, List<String> imageRefs,
                              String additionalPrompt, List<OtherScene> otherScenes);
 }

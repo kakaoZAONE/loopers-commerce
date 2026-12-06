@@ -1,5 +1,6 @@
 package com.loopers.infrastructure.ai;
 
+import com.fasterxml.jackson.annotation.JsonAlias;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import java.util.List;
@@ -17,5 +18,7 @@ public record KakaoAiDto(@JsonProperty("run_id") String runId, List<Scene> scene
                         @JsonProperty("image_url") String imageUrl,
                         Boolean verified, Integer attempts, String error,
                         @JsonProperty("next_play") String nextPlay,
-                        @JsonProperty("check_before_use") List<String> checkBeforeUse) {}
+                        @JsonProperty("check_before_use") List<String> checkBeforeUse,
+                        @JsonAlias({"appliedFeatures", "applied_features", "used_features"}) List<String> appliedFeatures,
+                        @JsonAlias({"combinedMaterials", "combined_materials"}) List<String> combinedMaterials) {}
 }

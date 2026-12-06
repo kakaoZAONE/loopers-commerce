@@ -61,7 +61,7 @@ public class FastApiPlayGenerator implements PlayGenerator {
             if (response.scenes() != null) {
                 for (KakaoAiDto.Scene scene : response.scenes()) {
                     SceneType type = parseType(scene.type());
-                    if (type != null && sceneTypes.contains(type)) byType.putIfAbsent(type, toDraft(type, scene));
+                    if (type != null && sceneTypes.contains(type)) byType.putIfAbsent(type, toDraft(type, scene, response.runId()));
                 }
             }
             return sceneTypes.stream().map(t -> byType.getOrDefault(t, SceneDraft.invalid(t))).toList();
@@ -81,11 +81,68 @@ public class FastApiPlayGenerator implements PlayGenerator {
     }
 
     @Override
-    public SceneDraft generateScene(SceneType type, Map<String, Object> material, List<String> imageRefs,
+    public SceneDraft generateScene(String aiRunId, SceneType type, Map<String, Object> material, List<String> imageRefs,
                                    String additionalPrompt, List<OtherScene> otherScenes) {
-        // kakao_ai exposes per-type regeneration only for a previous run_id. We don't persist AI run ids yet,
-        // so request the current API's full generation and keep the requested scene in the application layer.
-        return generate(null, material, imageRefs, List.of(type), additionalPrompt).stream().findFirst()
+        // Existing explorations predate run_id persistence, so keep them usable through the full endpoint.
+        if (aiRunId == null || aiRunId.isBlank()) {
+            return generateFallback(type, material, imageRefs, additionalPrompt, otherScenes);
+        }
+        try {
+            String aiType = switch (type) {
+                case EXPLORE -> "탐색";
+                case TRANSFORM -> "변형";
+                case COMBINE -> "조합";
+            };
+            String json = client.post().uri(uriBuilder -> {
+                var builder = uriBuilder.path("/regenerate/{run_id}/{play_type}");
+                if (additionalPrompt != null && !additionalPrompt.isBlank()) {
+                    builder.queryParam("additional_prompt", additionalPrompt.trim());
+                }
+                return builder.build(aiRunId, aiType);
+            }).accept(MediaType.APPLICATION_JSON).retrieve().body(String.class);
+            KakaoAiDto response = mapper.readValue(json, KakaoAiDto.class);
+            if (response.scenes() != null) {
+                for (KakaoAiDto.Scene scene : response.scenes()) {
+                    if (type == parseType(scene.type())) return toDraft(type, scene, response.runId());
+                }
+            }
+            return SceneDraft.invalid(type);
+        } catch (RestClientResponseException e) {
+            log.warn("kakao_ai per-scene regeneration failed status={}", e.getStatusCode().value());
+            // The AI process may have restarted and lost an older run. Preserve regeneration by starting
+            // a fresh run and selecting the requested scene from its response.
+            if (e.getStatusCode().value() == 404 || e.getStatusCode().value() == 409) {
+                return generateFallback(type, material, imageRefs, additionalPrompt, otherScenes);
+            }
+            ErrorType error = e.getStatusCode().value() == 503 ? ErrorType.AI_SERVER_UNAVAILABLE
+                : ErrorType.AI_GENERATION_FAILED;
+            throw new CoreException(error);
+        } catch (ResourceAccessException e) {
+            if (e.getCause() instanceof SocketTimeoutException) throw new CoreException(ErrorType.AI_TIMEOUT);
+            log.warn("kakao_ai connection failed: {}", e.getMessage());
+            throw new CoreException(ErrorType.AI_SERVER_UNAVAILABLE);
+        } catch (CoreException e) {
+            throw e;
+        } catch (Exception e) {
+            log.warn("kakao_ai regeneration response could not be parsed: {}", e.getMessage());
+            throw new CoreException(ErrorType.AI_GENERATION_FAILED);
+        }
+    }
+
+    private SceneDraft generateFallback(SceneType type, Map<String, Object> material, List<String> imageRefs,
+                                        String additionalPrompt, List<OtherScene> otherScenes) {
+        StringBuilder prompt = new StringBuilder("다시 생성할 장면: ").append(type.name());
+        if (otherScenes != null && !otherScenes.isEmpty()) {
+            String titles = otherScenes.stream()
+                .filter(scene -> scene.title() != null && !scene.title().isBlank())
+                .map(scene -> scene.sceneType().name() + ": " + scene.title())
+                .collect(java.util.stream.Collectors.joining(" / "));
+            if (!titles.isBlank()) prompt.append("\n이미 생성된 다른 장면과 놀이 방식이 겹치지 않게 해 주세요: ").append(titles);
+        }
+        if (additionalPrompt != null && !additionalPrompt.isBlank()) {
+            prompt.append("\n추가 요청: ").append(additionalPrompt.trim());
+        }
+        return generate(null, material, imageRefs, List.of(type), prompt.toString()).stream().findFirst()
             .orElseGet(() -> SceneDraft.invalid(type));
     }
 
@@ -132,7 +189,7 @@ public class FastApiPlayGenerator implements PlayGenerator {
         return body;
     }
 
-    private SceneDraft toDraft(SceneType type, KakaoAiDto.Scene s) {
+    private SceneDraft toDraft(SceneType type, KakaoAiDto.Scene s, String aiRunId) {
         String imageUrl = s.imageUrl();
         String imageBase64 = null;
         String mimeType = "image/jpeg";
@@ -156,10 +213,12 @@ public class FastApiPlayGenerator implements PlayGenerator {
         String desc = List.of(madeThing, logic, child).stream().filter(v -> !v.isBlank()).collect(java.util.stream.Collectors.joining("\n"));
         boolean ok = s.error() == null && s.title() != null && !s.title().isBlank() && imageBase64 != null;
         return new SceneDraft(type, ok, s.title(), new UsageTransition(null, s.useShift()), desc,
-            s.caption(), List.of(), List.of(), s.nextPlay() == null ? List.of() : List.of(s.nextPlay()),
+            s.caption(), s.appliedFeatures() == null ? List.of() : s.appliedFeatures(),
+            s.combinedMaterials() == null ? List.of() : s.combinedMaterials(),
+            s.nextPlay() == null ? List.of() : List.of(s.nextPlay()),
             s.checkBeforeUse() == null ? List.of() : s.checkBeforeUse(), imageBase64, mimeType,
             Boolean.TRUE.equals(s.verified()) ? "PASSED" : "REVIEW", s.error(), s.attempts(),
-            ok ? null : "SCENE_GENERATION_FAILED", ok ? null : "AI 장면을 완성하지 못했어요.");
+            ok ? null : "SCENE_GENERATION_FAILED", ok ? null : "AI 장면을 완성하지 못했어요.", aiRunId);
     }
 
     private static SceneType parseType(String value) {
