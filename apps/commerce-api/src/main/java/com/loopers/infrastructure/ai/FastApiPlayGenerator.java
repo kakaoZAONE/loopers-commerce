@@ -83,9 +83,10 @@ public class FastApiPlayGenerator implements PlayGenerator {
     @Override
     public SceneDraft generateScene(String aiRunId, SceneType type, Map<String, Object> material, List<String> imageRefs,
                                    String additionalPrompt, List<OtherScene> otherScenes) {
-        // Existing explorations predate run_id persistence, so keep them usable through the full endpoint.
+        // 기존 생성 ID가 없으면 재생성 실패 처리
         if (aiRunId == null || aiRunId.isBlank()) {
-            return generateFallback(type, material, imageRefs, additionalPrompt, otherScenes);
+            log.warn("AI regeneration failed: missing run_id");
+            throw new CoreException(ErrorType.AI_GENERATION_FAILED);
         }
         try {
             String aiType = switch (type) {
@@ -109,11 +110,6 @@ public class FastApiPlayGenerator implements PlayGenerator {
             return SceneDraft.invalid(type);
         } catch (RestClientResponseException e) {
             log.warn("kakao_ai per-scene regeneration failed status={}", e.getStatusCode().value());
-            // The AI process may have restarted and lost an older run. Preserve regeneration by starting
-            // a fresh run and selecting the requested scene from its response.
-            if (e.getStatusCode().value() == 404 || e.getStatusCode().value() == 409) {
-                return generateFallback(type, material, imageRefs, additionalPrompt, otherScenes);
-            }
             ErrorType error = e.getStatusCode().value() == 503 ? ErrorType.AI_SERVER_UNAVAILABLE
                 : ErrorType.AI_GENERATION_FAILED;
             throw new CoreException(error);
@@ -128,24 +124,7 @@ public class FastApiPlayGenerator implements PlayGenerator {
             throw new CoreException(ErrorType.AI_GENERATION_FAILED);
         }
     }
-
-    private SceneDraft generateFallback(SceneType type, Map<String, Object> material, List<String> imageRefs,
-                                        String additionalPrompt, List<OtherScene> otherScenes) {
-        StringBuilder prompt = new StringBuilder("다시 생성할 장면: ").append(type.name());
-        if (otherScenes != null && !otherScenes.isEmpty()) {
-            String titles = otherScenes.stream()
-                .filter(scene -> scene.title() != null && !scene.title().isBlank())
-                .map(scene -> scene.sceneType().name() + ": " + scene.title())
-                .collect(java.util.stream.Collectors.joining(" / "));
-            if (!titles.isBlank()) prompt.append("\n이미 생성된 다른 장면과 놀이 방식이 겹치지 않게 해 주세요: ").append(titles);
-        }
-        if (additionalPrompt != null && !additionalPrompt.isBlank()) {
-            prompt.append("\n추가 요청: ").append(additionalPrompt.trim());
-        }
-        return generate(null, material, imageRefs, List.of(type), prompt.toString()).stream().findFirst()
-            .orElseGet(() -> SceneDraft.invalid(type));
-    }
-
+    
     private MultiValueMap<String, Object> toForm(Map<String, Object> m, List<String> refs, String prompt) {
         MultiValueMap<String, Object> body = new LinkedMultiValueMap<>();
         add(body, "name", text(m, "name", text(m, "description", "소재")));
