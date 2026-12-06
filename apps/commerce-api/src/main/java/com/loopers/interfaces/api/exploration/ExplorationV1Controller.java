@@ -15,6 +15,7 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestHeader;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.ResponseStatus;
 import org.springframework.web.bind.annotation.RestController;
 
@@ -44,9 +45,10 @@ public class ExplorationV1Controller implements ExplorationV1ApiSpec {
     @GetMapping("/api/v1/explorations/{explorationId}")
     @Override
     public ApiResponse<ExplorationV1Dto.ExplorationResponse> get(@PathVariable("explorationId") Long explorationId,
+                                                                 @RequestParam(value = "latest", defaultValue = "false") boolean latest,
                                                                  Requester requester) {
         return ApiResponse.success("탐색 결과 상세 조회 성공",
-            ExplorationV1Dto.ExplorationResponse.from(explorationFacade.get(requester, explorationId)));
+            ExplorationV1Dto.ExplorationResponse.from(explorationFacade.get(requester, explorationId, latest)));
     }
 
     @PostMapping("/api/v1/explorations/{explorationId}/scenes/{sceneType}/regenerate")
