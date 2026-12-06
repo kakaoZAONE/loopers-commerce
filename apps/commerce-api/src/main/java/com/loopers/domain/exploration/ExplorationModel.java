@@ -52,6 +52,10 @@ public class ExplorationModel extends BaseEntity {
     @Column(name = "additional_prompt", length = 500)
     private String additionalPrompt;
 
+    /** AI 서버가 저장한 중간 결과 실행 ID. 한 장면 재생성에서 후보와 사용 이력을 이어 쓴다. */
+    @Column(name = "ai_run_id", length = 100)
+    private String aiRunId;
+
     @Enumerated(EnumType.STRING)
     @Column(nullable = false, length = 20)
     private ExplorationStatus status;
@@ -90,6 +94,12 @@ public class ExplorationModel extends BaseEntity {
 
     public boolean isSaved() {
         return savedAt != null;
+    }
+
+    public void updateAiRunId(String aiRunId) {
+        if (aiRunId != null && !aiRunId.isBlank()) {
+            this.aiRunId = aiRunId.trim();
+        }
     }
 
     public boolean isDeleted() {
