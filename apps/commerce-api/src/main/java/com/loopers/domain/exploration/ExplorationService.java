@@ -62,10 +62,18 @@ public class ExplorationService {
     @Transactional
     public ExplorationModel addGeneration(Requester requester, Long explorationId, SceneType type,
                                           SceneGenerationModel generation) {
+        return addGeneration(requester, explorationId, type, generation, null);
+    }
+
+    /** 생성 결과와 AI run_id를 한 트랜잭션으로 저장해 다음 선택 재생성에 사용한다. */
+    @Transactional
+    public ExplorationModel addGeneration(Requester requester, Long explorationId, SceneType type,
+                                          SceneGenerationModel generation, String aiRunId) {
         ExplorationModel exploration = getOwned(requester, explorationId);
         PlaySceneModel scene = exploration.scene(type)
             .orElseThrow(() -> new CoreException(ErrorType.EXPLORATION_NOT_FOUND, "장면을 찾을 수 없어요."));
         scene.addGeneration(generation);
+        exploration.updateAiRunId(aiRunId);
         exploration.recalculateStatus();
         return explorationRepository.save(exploration);
     }
