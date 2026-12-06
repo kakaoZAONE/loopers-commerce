@@ -83,9 +83,19 @@ public class FastApiPlayGenerator implements PlayGenerator {
     @Override
     public SceneDraft generateScene(SceneType type, Map<String, Object> material, List<String> imageRefs,
                                    String additionalPrompt, List<OtherScene> otherScenes) {
-        // kakao_ai exposes per-type regeneration only for a previous run_id. We don't persist AI run ids yet,
-        // so request the current API's full generation and keep the requested scene in the application layer.
-        return generate(null, material, imageRefs, List.of(type), additionalPrompt).stream().findFirst()
+        // Include the requested type and successful sibling titles so the model can avoid repeating existing ideas.
+        // The currently integrated /generate contract does not expose a verified scene-only operation/run_id;
+        // keep the API call compatible and select the requested type from its response.
+        String context = "다시 생성할 장면: " + type.name();
+        if (otherScenes != null && !otherScenes.isEmpty()) {
+            String titles = otherScenes.stream()
+                .filter(scene -> scene.title() != null && !scene.title().isBlank())
+                .map(scene -> scene.sceneType().name() + ": " + scene.title())
+                .collect(java.util.stream.Collectors.joining(" / "));
+            if (!titles.isBlank()) context += "\n이미 생성된 다른 장면과 놀이 방식이 겹치지 않게 해 주세요: " + titles;
+        }
+        if (additionalPrompt != null && !additionalPrompt.isBlank()) context += "\n추가 요청: " + additionalPrompt.trim();
+        return generate(null, material, imageRefs, context, List.of(type)).stream().findFirst()
             .orElseGet(() -> SceneDraft.invalid(type));
     }
 
@@ -156,7 +166,9 @@ public class FastApiPlayGenerator implements PlayGenerator {
         String desc = List.of(madeThing, logic, child).stream().filter(v -> !v.isBlank()).collect(java.util.stream.Collectors.joining("\n"));
         boolean ok = s.error() == null && s.title() != null && !s.title().isBlank() && imageBase64 != null;
         return new SceneDraft(type, ok, s.title(), new UsageTransition(null, s.useShift()), desc,
-            s.caption(), List.of(), List.of(), s.nextPlay() == null ? List.of() : List.of(s.nextPlay()),
+            s.caption(), s.appliedFeatures() == null ? List.of() : s.appliedFeatures(),
+            s.combinedMaterials() == null ? List.of() : s.combinedMaterials(),
+            s.nextPlay() == null ? List.of() : List.of(s.nextPlay()),
             s.checkBeforeUse() == null ? List.of() : s.checkBeforeUse(), imageBase64, mimeType,
             Boolean.TRUE.equals(s.verified()) ? "PASSED" : "REVIEW", s.error(), s.attempts(),
             ok ? null : "SCENE_GENERATION_FAILED", ok ? null : "AI 장면을 완성하지 못했어요.");
